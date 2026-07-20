@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "URL Snapshot",
+  "version": "1.0.0",
+  "description": "Instantly save the current URL and visible tab as a matching text and PNG pair.",
+  "permissions": [
+    "activeTab",
+    "downloads"
+  ],
+  "action": {
+    "default_title": "Save URL snapshot"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
