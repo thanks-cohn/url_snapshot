@@ -6,6 +6,8 @@ function setStatus(text) {
   document.getElementById("status").textContent = text || "";
 }
 
+function short(value) { return value ? `${value.slice(0, 14)}…${value.slice(-8)}` : "(none)"; }
+
 function renderRecord(record, canCancel) {
   const node = document.createElement("div");
   node.className = "record";
@@ -13,12 +15,20 @@ function renderRecord(record, canCancel) {
   title.textContent = record.title || "(untitled)";
   const meta = document.createElement("div");
   meta.className = "meta";
-  meta.textContent = `${record.state} · tab ${record.tabId} · ${record.capturedIso}\n${record.url}`;
+  meta.textContent = `${record.state} · tab ${record.tabId} · ${record.capturedIso}\n${record.url}\nDownload key: ${short(record.provenance_id)}`;
   node.append(title, meta);
+  if (record.provenance_id) {
+    const copy = document.createElement("button");
+    copy.className = "copy"; copy.textContent = "Copy download key";
+    copy.addEventListener("click", async () => { await navigator.clipboard.writeText(record.provenance_id); setStatus("Download key copied."); });
+    node.append(copy);
+  }
   if (record.downloadId !== undefined) {
     const dl = document.createElement("div");
     dl.className = "meta";
-    dl.textContent = `download ID: ${record.downloadId}${record.finalPath ? ` · ${record.finalPath}` : ""}`;
+    dl.textContent = record.state === "completed" ?
+      `Download ownership: proven\nPortable sidecar: ${record.sidecarStatus || "failed"}\nLinux xattr: ${record.xattrStatus || "failed"}\nDownload SHA-256: ${short(record.downloadSha256)}\nFinal path: ${record.finalPath || ""}` :
+      `download ID: ${record.downloadId}${record.finalPath ? ` · ${record.finalPath}` : ""}`;
     node.append(dl);
   }
   if (canCancel) {
