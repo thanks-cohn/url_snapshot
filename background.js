@@ -1,3 +1,5 @@
+importScripts("provenance.js");
+
 const SNAPSHOT_DIR = "URL Snapshots";
 const STORE_KEY = "queueRecords";
 const INTERNAL_DOWNLOAD_IDS_KEY = "internalDownloadIds";
@@ -15,15 +17,10 @@ function safePart(value) {
 function snapshotName(tabOrRecord) {
   const now = tabOrRecord.captured ? new Date(tabOrRecord.captured) : new Date();
   const stamp = now.toISOString().replace(/:/g, "-").replace(/\.\d{3}Z$/, "Z");
-
   let site = "page";
-  try {
-    site = new URL(tabOrRecord.url).hostname || "page";
-  } catch (_) {
-    // Opera can expose internal URLs that URL() does not accept.
-  }
-
-  return `${stamp}_${safePart(site)}`;
+  try { site = new URL(tabOrRecord.url).hostname || "page"; } catch (_) {}
+  const shortId = (tabOrRecord.provenance_id || "usp1-unknown").slice(0, 14);
+  return `${stamp}_${safePart(site)}_${shortId}`;
 }
 
 function download(url, filename) {
@@ -75,21 +72,43 @@ async function updateBadge(records) {
 
 function textFor(record) {
   return [
-    `URL: ${record.url}`,
+    "URL Snapshot Provenance v1",
+    `Provenance-ID: ${record.provenance_id}`,
+    `Source-URL: ${record.url}`,
     `Title: ${record.title || ""}`,
+    `Captured-ISO: ${record.capturedIso}`,
+    "",
     `Captured: ${new Date(record.captured).toString()}`,
-    `Captured ISO: ${record.capturedIso}`,
     ""
   ].join("\n");
 }
 
 async function saveArtifacts(record) {
+  const P = UrlSnapshotProvenance;
   const base = snapshotName(record);
-  const txt = `data:text/plain;charset=utf-8,${encodeURIComponent(textFor(record))}`;
-  const txtId = await download(txt, `${base}.txt`);
-  const pngId = await download(record.pngDataUrl, `${base}.png`);
-  await rememberInternalDownload(txtId);
-  await rememberInternalDownload(pngId);
+  const textFilename = `${base}.txt`;
+  const pngFilename = `${base}.png`;
+  const manifestFilename = `${base}.provenance.json`;
+  const txtBytes = P.bytesFromString(textFor(record));
+  const pngOriginal = P.dataUrlToBytes(record.pngDataUrl);
+  const pngBytes = P.embedPngMetadata(pngOriginal, {
+    provenance_schema: P.SCHEMA, provenance_id: record.provenance_id,
+    source_url: record.url, page_title: record.title || "", captured_iso: record.capturedIso
+  });
+  const textSha = await P.sha256Hex(txtBytes);
+  const pngSha = await P.sha256Hex(pngBytes);
+  const manifest = {
+    schema: P.SCHEMA, provenance_id: record.provenance_id,
+    source: { url: record.url, title: record.title || "", captured_iso: record.capturedIso },
+    artifacts: { text: { filename: textFilename, sha256: textSha }, screenshot: { filename: pngFilename, sha256: pngSha } },
+    download: null
+  };
+  const txtId = await download(P.bytesToDataUrl(txtBytes, "text/plain;charset=utf-8"), textFilename);
+  const pngId = await download(P.bytesToDataUrl(pngBytes, "image/png"), pngFilename);
+  const manifestId = await download(P.bytesToDataUrl(P.bytesFromString(JSON.stringify(manifest, null, 2) + "\n"), "application/json"), manifestFilename);
+  await rememberInternalDownload(txtId); await rememberInternalDownload(pngId); await rememberInternalDownload(manifestId);
+  record.snapshotText = textFilename; record.snapshotPng = pngFilename; record.snapshotManifest = manifestFilename;
+  return { textFilename, pngFilename, manifestFilename };
 }
 
 async function currentTab() {
@@ -117,6 +136,7 @@ async function snapshotNow() {
     openerTabId: tab.openerTabId, url: tab.url, title: tab.title || "",
     captured, capturedIso: new Date(captured).toISOString(), pngDataUrl, state: "snapshot"
   };
+  record.provenance_id = await UrlSnapshotProvenance.provenanceId(record.url, record.capturedIso);
   await saveArtifacts(record);
 }
 
@@ -131,6 +151,7 @@ async function queuePage() {
     url: tab.url, title: tab.title || "", captured, capturedIso: new Date(captured).toISOString(),
     pngDataUrl, state: "armed"
   };
+  record.provenance_id = await UrlSnapshotProvenance.provenanceId(record.url, record.capturedIso);
   await saveArtifacts(record);
   const storedRecord = { ...record, pngSaved: true };
   delete storedRecord.pngDataUrl;
@@ -190,9 +211,15 @@ function searchDownload(id) {
   return new Promise((resolve) => chrome.downloads.search({ id }, (items) => resolve(items && items[0])));
 }
 
-async function sendToHelper(path, sourceUrl) {
+async function sendToHelper(path, record) {
   return new Promise((resolve) => {
-    chrome.runtime.sendNativeMessage(HELPER_NAME, { path, sourceUrl, xattr: "user.source_page_url" }, () => resolve(!chrome.runtime.lastError));
+    chrome.runtime.sendNativeMessage(HELPER_NAME, {
+      path, sourceUrl: record.url, capturedIso: record.capturedIso, provenanceId: record.provenance_id,
+      snapshotText: record.snapshotText, snapshotPng: record.snapshotPng, snapshotManifest: record.snapshotManifest
+    }, (response) => {
+      const error = chrome.runtime.lastError;
+      resolve(error ? { ok: false, error: error.message } : response);
+    });
   });
 }
 
@@ -204,7 +231,12 @@ chrome.downloads.onChanged.addListener(async (delta) => {
   const item = await searchDownload(delta.id);
   if (!item || !item.exists || !item.filename) return;
   record.finalPath = item.filename;
-  record.helperSent = await sendToHelper(item.filename, record.url);
+  const helper = await sendToHelper(item.filename, record);
+  record.helperResult = helper;
+  record.helperSent = !!(helper && helper.ok);
+  record.sidecarStatus = helper && helper.sidecar ? "written" : "failed";
+  record.xattrStatus = helper && helper.xattrStatus ? helper.xattrStatus : "failed";
+  record.downloadSha256 = helper && helper.sha256;
   record.state = "completed";
   record.completedAt = Date.now();
   await saveRecords(records);
