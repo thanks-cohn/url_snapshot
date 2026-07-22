@@ -1,3 +1,9 @@
+const SNAPSHOT_DIR = "URL Snapshots";
+const STORE_KEY = "queueRecords";
+const INTERNAL_DOWNLOAD_IDS_KEY = "internalDownloadIds";
+const HELPER_NAME = "url_snapshot_helper";
+const recentRequests = [];
+
 function safePart(value) {
   return String(value || "page")
     .replace(/^www\./i, "")
@@ -6,13 +12,13 @@ function safePart(value) {
     .slice(0, 80) || "page";
 }
 
-function snapshotName(tab) {
-  const now = new Date();
+function snapshotName(tabOrRecord) {
+  const now = tabOrRecord.captured ? new Date(tabOrRecord.captured) : new Date();
   const stamp = now.toISOString().replace(/:/g, "-").replace(/\.\d{3}Z$/, "Z");
 
   let site = "page";
   try {
-    site = new URL(tab.url).hostname || "page";
+    site = new URL(tabOrRecord.url).hostname || "page";
   } catch (_) {
     // Opera can expose internal URLs that URL() does not accept.
   }
@@ -20,62 +26,203 @@ function snapshotName(tab) {
   return `${stamp}_${safePart(site)}`;
 }
 
-function showResult(text, color) {
-  chrome.action.setBadgeBackgroundColor({ color });
-  chrome.action.setBadgeText({ text });
-  setTimeout(() => chrome.action.setBadgeText({ text: "" }), 1200);
+function download(url, filename) {
+  return new Promise((resolve, reject) => {
+    chrome.downloads.download(
+      { url, filename: `${SNAPSHOT_DIR}/${filename}`, conflictAction: "uniquify", saveAs: false },
+      (downloadId) => {
+        const error = chrome.runtime.lastError;
+        if (error) reject(new Error(error.message));
+        else resolve(downloadId);
+      }
+    );
+  });
 }
 
-function download(url, filename, done) {
-  chrome.downloads.download(
-    {
-      url,
-      filename: `URL Snapshots/${filename}`,
-      conflictAction: "uniquify",
-      saveAs: false
-    },
-    () => {
-      const error = chrome.runtime.lastError;
-      done(error ? new Error(error.message) : null);
-    }
-  );
+async function getStored(key, fallback) {
+  const data = await chrome.storage.local.get(key);
+  return data[key] || fallback;
 }
 
-chrome.action.onClicked.addListener((tab) => {
-  if (!tab || !tab.url) {
-    showResult("ERR", "#b91c1c");
-    return;
-  }
+async function setStored(key, value) {
+  await chrome.storage.local.set({ [key]: value });
+}
 
-  const base = snapshotName(tab);
-  const captured = new Date();
-  const text = [
-    `URL: ${tab.url}`,
-    `Title: ${tab.title || ""}`,
-    `Captured: ${captured.toString()}`,
-    `Captured ISO: ${captured.toISOString()}`,
+async function getRecords() {
+  return getStored(STORE_KEY, []);
+}
+
+async function saveRecords(records) {
+  await setStored(STORE_KEY, records.slice(-50));
+  await updateBadge(records);
+}
+
+async function rememberInternalDownload(id) {
+  const ids = await getStored(INTERNAL_DOWNLOAD_IDS_KEY, []);
+  ids.push(id);
+  await setStored(INTERNAL_DOWNLOAD_IDS_KEY, ids.slice(-200));
+}
+
+async function isInternalDownload(id) {
+  return (await getStored(INTERNAL_DOWNLOAD_IDS_KEY, [])).includes(id);
+}
+
+async function updateBadge(records) {
+  const armed = (records || await getRecords()).filter((r) => r.state === "armed").length;
+  await chrome.action.setBadgeBackgroundColor({ color: "#2563eb" });
+  await chrome.action.setBadgeText({ text: armed ? String(armed) : "" });
+}
+
+function textFor(record) {
+  return [
+    `URL: ${record.url}`,
+    `Title: ${record.title || ""}`,
+    `Captured: ${new Date(record.captured).toString()}`,
+    `Captured ISO: ${record.capturedIso}`,
     ""
   ].join("\n");
-  const textUrl = `data:text/plain;charset=utf-8,${encodeURIComponent(text)}`;
+}
 
-  chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" }, (imageUrl) => {
-    const captureError = chrome.runtime.lastError;
-    if (captureError || !imageUrl) {
-      showResult("ERR", "#b91c1c");
-      return;
-    }
+async function saveArtifacts(record) {
+  const base = snapshotName(record);
+  const txt = `data:text/plain;charset=utf-8,${encodeURIComponent(textFor(record))}`;
+  const txtId = await download(txt, `${base}.txt`);
+  const pngId = await download(record.pngDataUrl, `${base}.png`);
+  await rememberInternalDownload(txtId);
+  await rememberInternalDownload(pngId);
+}
 
-    let failures = 0;
-    let finished = 0;
-    const complete = (error) => {
-      if (error) failures += 1;
-      finished += 1;
-      if (finished === 2) {
-        showResult(failures ? "ERR" : "OK", failures ? "#b91c1c" : "#15803d");
-      }
-    };
+async function currentTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab;
+}
 
-    download(textUrl, `${base}.txt`, complete);
-    download(imageUrl, `${base}.png`, complete);
+async function captureForTab(tab) {
+  return new Promise((resolve, reject) => {
+    chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" }, (imageUrl) => {
+      const error = chrome.runtime.lastError;
+      if (error || !imageUrl) reject(new Error(error ? error.message : "No image captured"));
+      else resolve(imageUrl);
+    });
   });
+}
+
+async function snapshotNow() {
+  const tab = await currentTab();
+  if (!tab || !tab.url) throw new Error("No active page URL");
+  const captured = Date.now();
+  const pngDataUrl = await captureForTab(tab);
+  const record = {
+    id: crypto.randomUUID(), tabId: tab.id, frameId: 0, windowId: tab.windowId,
+    openerTabId: tab.openerTabId, url: tab.url, title: tab.title || "",
+    captured, capturedIso: new Date(captured).toISOString(), pngDataUrl, state: "snapshot"
+  };
+  await saveArtifacts(record);
+}
+
+async function queuePage() {
+  const tab = await currentTab();
+  if (!tab || !tab.url) throw new Error("No active page URL");
+  const captured = Date.now();
+  const pngDataUrl = await captureForTab(tab);
+  const record = {
+    id: crypto.randomUUID(), tabId: tab.id, frameId: 0, windowId: tab.windowId,
+    openerTabId: tab.openerTabId, openerLineage: tab.openerTabId ? [tab.openerTabId] : [],
+    url: tab.url, title: tab.title || "", captured, capturedIso: new Date(captured).toISOString(),
+    pngDataUrl, state: "armed"
+  };
+  await saveArtifacts(record);
+  const storedRecord = { ...record, pngSaved: true };
+  delete storedRecord.pngDataUrl;
+  const records = (await getRecords()).filter((r) => !(r.state === "armed" && r.tabId === tab.id));
+  records.push(storedRecord);
+  await saveRecords(records);
+  return storedRecord;
+}
+
+function ownsRequest(record, request) {
+  const sameTab = request.tabId === record.tabId;
+  const childTab = record.openerLineage && record.openerLineage.includes(request.tabId);
+  const sameFrame = record.frameId === undefined || request.frameId === undefined || request.frameId === record.frameId;
+  return record.state === "armed" && (sameTab || childTab) && sameFrame;
+}
+
+function rememberRequest(details) {
+  if (details.tabId < 0) return;
+  recentRequests.push({
+    url: details.url, tabId: details.tabId, frameId: details.frameId,
+    initiator: details.initiator, timeStamp: details.timeStamp || Date.now()
+  });
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  while (recentRequests.length > 500 || (recentRequests[0] && recentRequests[0].timeStamp < cutoff)) recentRequests.shift();
+}
+
+chrome.webRequest.onBeforeRequest.addListener(rememberRequest, { urls: ["<all_urls>"] });
+
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (!tab.openerTabId) return;
+  const records = await getRecords();
+  let changed = false;
+  for (const record of records) {
+    if (record.state === "armed" && record.tabId === tab.openerTabId) {
+      record.openerLineage = Array.from(new Set([...(record.openerLineage || []), tab.id]));
+      changed = true;
+    }
+  }
+  if (changed) await saveRecords(records);
 });
+
+chrome.downloads.onCreated.addListener(async (item) => {
+  if (item.byExtensionId === chrome.runtime.id || await isInternalDownload(item.id)) return;
+  const request = [...recentRequests].reverse().find((r) => r.url === item.url);
+  if (!request) return;
+  const records = await getRecords();
+  const matches = records.filter((r) => ownsRequest(r, request));
+  if (matches.length !== 1) return;
+  const record = matches[0];
+  record.state = "bound";
+  record.downloadId = item.id;
+  record.boundAt = Date.now();
+  await saveRecords(records);
+});
+
+function searchDownload(id) {
+  return new Promise((resolve) => chrome.downloads.search({ id }, (items) => resolve(items && items[0])));
+}
+
+async function sendToHelper(path, sourceUrl) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendNativeMessage(HELPER_NAME, { path, sourceUrl, xattr: "user.source_page_url" }, () => resolve(!chrome.runtime.lastError));
+  });
+}
+
+chrome.downloads.onChanged.addListener(async (delta) => {
+  if (!delta.state || delta.state.current !== "complete") return;
+  const records = await getRecords();
+  const record = records.find((r) => r.state === "bound" && r.downloadId === delta.id);
+  if (!record) return;
+  const item = await searchDownload(delta.id);
+  if (!item || !item.exists || !item.filename) return;
+  record.finalPath = item.filename;
+  record.helperSent = await sendToHelper(item.filename, record.url);
+  record.state = "completed";
+  record.completedAt = Date.now();
+  await saveRecords(records);
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  (async () => {
+    if (message.type === "snapshotNow") { await snapshotNow(); return { ok: true }; }
+    if (message.type === "queuePage") return { ok: true, record: await queuePage() };
+    if (message.type === "getRecords") return await getRecords();
+    if (message.type === "cancelQueue") {
+      await saveRecords((await getRecords()).filter((r) => r.id !== message.id || r.state !== "armed"));
+      return { ok: true };
+    }
+    return { ok: false, error: "Unknown message" };
+  })().then(sendResponse, (error) => sendResponse({ ok: false, error: error.message }));
+  return true;
+});
+
+chrome.runtime.onStartup.addListener(() => updateBadge());
+chrome.runtime.onInstalled.addListener(() => updateBadge());
